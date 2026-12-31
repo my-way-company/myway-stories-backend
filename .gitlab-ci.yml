@@ -1,0 +1,186 @@
+stages:
+  - verify
+  - security
+  - publish
+  - github
+  - manual
+
+variables:
+  SECURITY_SCANNER_REF: 'v-2'
+
+  SECURITY_SCAN_PROFILE: 'node'
+
+  IMAGE_NAME: '$CI_REGISTRY_IMAGE:$CI_PIPELINE_IID'
+  PUSH_MAX_ATTEMPTS: 3
+  IMAGES_VERSIONS_FOR_DELETE: '2'
+  TAG_NAME: 'v-$CI_PIPELINE_IID'
+  REPOSITORY_URL: 'https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git'
+  SUMMARY_FILE: $CI_PROJECT_DIR/outputs/ci-summary.log
+
+default:
+  tags:
+    - deploy-nodejs
+  before_script:
+    - 'mkdir -p -- "$CI_PROJECT_DIR/outputs"'
+    - ': > "$SUMMARY_FILE"'
+    - |
+      echo "-----------------------------------------------"
+      echo "|=> Runner user > $(whoami)"
+      echo "|=> Current directory > $(pwd)"
+      echo "|=> CI_PROJECT_DIR > $CI_PROJECT_DIR"
+      echo "|=> IMAGE_NAME > $IMAGE_NAME"
+      echo "-----------------------------------------------"
+
+.master:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+
+build_and_test:
+  stage: verify
+  extends: .master
+
+  script:
+    - |
+      echo "|=> Running deploy, API → PostgreSQL integration and load checks..."
+      cd "$CI_PROJECT_DIR"
+      TEST_PRODUCTION_IMAGE_ARCHIVE="$CI_PROJECT_DIR/outputs/production-image.tar.gz" ./app/test/test-run.sh
+
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - outputs/production-image.tar.gz
+      - outputs/production-image.tar.gz.ref
+
+scan_image:
+  stage: security
+  extends: .master
+  needs:
+    - job: build_and_test
+      artifacts: true
+  script:
+    - rm -f -- "$CI_PROJECT_DIR/outputs/security-reports/production.json"
+    - |
+      set -euo pipefail
+      scanner_dir="$CI_BUILDS_DIR/.infra_security-scanner-$CI_JOB_ID"
+      trap 'rm -rf -- "$scanner_dir"' EXIT
+      git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SECURITY_SCANNER_REF" \
+        "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_NAMESPACE}/infra_security-scanner.git" "$scanner_dir"
+      bash "$scanner_dir/security-scan.sh" "$CI_PROJECT_DIR/outputs/production-image.tar.gz" "$CI_PROJECT_DIR/outputs/security-reports/production.json"
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - outputs/security-reports/production.json
+
+publish_image:
+  stage: publish
+  extends: .master
+  needs:
+    - job: build_and_test
+      artifacts: true
+    - job: scan_image
+      artifacts: false
+  script:
+    - |
+      set -euo pipefail
+
+      cd "$CI_PROJECT_DIR"
+
+      REGISTRY_DOCKER_CONFIG="$CI_BUILDS_DIR/.docker-config-$CI_JOB_ID"
+
+      cleanup() {
+        local status=$?
+
+        if ! rm -rf -- "$REGISTRY_DOCKER_CONFIG" || [[ -e "$REGISTRY_DOCKER_CONFIG" ]]; then
+          echo '|=> ERROR: Docker credentials of this job were not removed.' >&2
+          echo '|=> ERROR: Docker credentials of this job were not removed.' >> "$SUMMARY_FILE"
+          status=1
+        fi
+        (
+          if [[ ! $CI_PIPELINE_IID =~ ^[1-9][0-9]*$ || ! $IMAGES_VERSIONS_FOR_DELETE =~ ^[0-9]+$ ]]; then
+            echo '|=> ERROR: Invalid IID or number of local versions to keep.' >&2
+            exit 1
+          fi
+          if [[ -f outputs/production-image.tar.gz.ref ]] && TESTED_IMAGE_REF=$(<outputs/production-image.tar.gz.ref) \
+            && docker image inspect "$TESTED_IMAGE_REF" >/dev/null 2>&1; then
+            docker rmi "$TESTED_IMAGE_REF" || echo "|=> WARNING: Source tag $TESTED_IMAGE_REF was not removed." >> "$SUMMARY_FILE"
+          fi
+          docker images --filter="reference=$CI_REGISTRY_IMAGE:*" --format '{{.Repository}}:{{.Tag}}' |
+            while read -r IMG; do
+              TAG=${IMG##*:}
+              if [[ "$TAG" =~ ^[0-9]+$ ]] && [ "$TAG" -lt $((CI_PIPELINE_IID - IMAGES_VERSIONS_FOR_DELETE)) ]; then
+                docker rmi "$IMG" || echo "|=> WARNING: Image $IMG was not removed or no longer exists." >> "$SUMMARY_FILE"
+              fi
+            done
+        ) || echo '|=> WARNING: Cleanup of local images was not completed.' >&2
+        exit "$status"
+      }
+      trap cleanup EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+
+      echo "$CI_JOB_TOKEN" | docker --config "$REGISTRY_DOCKER_CONFIG" login "$CI_REGISTRY" -u gitlab-ci-token --password-stdin
+
+      production_ready_image_ref=$(<outputs/production-image.tar.gz.ref)
+      docker load --input outputs/production-image.tar.gz
+      docker tag "$production_ready_image_ref" "$IMAGE_NAME"
+
+      for ((ATTEMPT = 1; ATTEMPT <= PUSH_MAX_ATTEMPTS; ATTEMPT++)); do
+        echo "|=> PUSH image $IMAGE_NAME — attempt $ATTEMPT/$PUSH_MAX_ATTEMPTS"
+        if docker --config "$REGISTRY_DOCKER_CONFIG" push "$IMAGE_NAME"; then break; fi
+        if (( ATTEMPT == PUSH_MAX_ATTEMPTS )); then
+          echo "|=> ERROR: PUSH failed after $PUSH_MAX_ATTEMPTS attempts." >> "$SUMMARY_FILE"
+          exit 1
+        fi
+        sleep 5
+      done
+
+      git config user.name 'GitLab CI'
+      git config user.email "gitlab-ci@$CI_SERVER_HOST"
+
+      if git ls-remote --exit-code --tags "$REPOSITORY_URL" "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
+        echo "|=> Tag '$TAG_NAME' already exists in the GitLab repository." >> "$SUMMARY_FILE"
+      else
+        git tag -d "$TAG_NAME" >/dev/null 2>&1 || true
+        git tag -a "$TAG_NAME" "$CI_COMMIT_SHA" -m "Push of image $IMAGE_NAME"
+        git push "$REPOSITORY_URL" "refs/tags/$TAG_NAME"
+      fi
+
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - outputs/ci-summary.log
+
+publish_github:
+  stage: github
+  needs:
+    - job: publish_image
+      artifacts: false
+  resource_group: github-public
+  timeout: 15m
+  allow_failure: true
+  script:
+    - bash ./ci/publish-github.sh --publish
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master" && $GITHUB_REPOSITORY'
+
+publish_unverified:
+  stage: manual
+  needs: []
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+      when: manual
+  allow_failure: true
+  script:
+    - |
+      set -euo pipefail
+      unverified_image="$CI_REGISTRY_IMAGE:$CI_PIPELINE_IID-unverified"
+      REGISTRY_DOCKER_CONFIG="$CI_BUILDS_DIR/.docker-config-$CI_JOB_ID"
+      trap 'rm -rf -- "$REGISTRY_DOCKER_CONFIG"; docker image rm "$unverified_image" >/dev/null 2>&1 || true' EXIT
+
+      docker build --no-cache -t "$unverified_image" .
+      echo "$CI_JOB_TOKEN" | docker --config "$REGISTRY_DOCKER_CONFIG" login "$CI_REGISTRY" -u gitlab-ci-token --password-stdin
+      docker --config "$REGISTRY_DOCKER_CONFIG" push "$unverified_image"
+      echo "|=> Image $unverified_image published WITHOUT tests or security scan."

@@ -1,0 +1,15 @@
+ARG IMAGE_NODE
+FROM ${IMAGE_NODE}
+
+WORKDIR /node/app
+
+COPY ./app/package*.json /node/app
+COPY ./app/.npmrc /node/app/.npmrc
+RUN npm ci --ignore-scripts --no-audit --no-fund && rm -f /node/app/.npmrc
+
+COPY ./app/src /node/app/src
+COPY ./app/test /node/app/test
+
+USER node
+
+CMD ["npm", "run", "--silent", "test:integration"]

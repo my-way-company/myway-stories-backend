@@ -1,0 +1,13 @@
+.git
+**/node_modules
+
+**/.env
+**/.env.*
+**/.envs
+**/.envs.*
+.test-env.*
+
+npm-audit-report.json
+npm-outdated-report.json
+*.log
+outputs

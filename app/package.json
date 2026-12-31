@@ -1,0 +1,35 @@
+{
+  "name": "my-way-backend",
+  "version": "1.0.0",
+  "description": "My Way backend — task API for Story Two, Four and Five",
+  "author": "My Way Company",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "dev-watch": "node ./watcher.js -- --env-file=.env --env-file=.envs ./src/server.js",
+    "dev:debug": "node ./watcher.js -- --trace-deprecation --trace-warnings --inspect --env-file=.env --env-file=.envs ./src/server.js",
+    "start:prod": "node --env-file=.env --env-file=.envs ./src/server.js",
+    "check": "find src test watcher.js -type f -name \"*.js\" -print0 | xargs -0 -n1 node --check",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --test --test-reporter=./test/reporter.js \"test/unit/*.test.js\"",
+    "test:integration": "node --test --test-concurrency=1 --test-reporter=./test/reporter.js \"test/integration/*.test.js\"",
+    "test:load": "node ./test/load/load.test.js",
+    "audit": "npm audit",
+    "outdated": "npm outdated"
+  },
+  "engines": {
+    "node": ">=26.5.0"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0"
+  },
+  "devDependencies": {
+    "pino-pretty": "^13.2.0"
+  },
+  "optionalDependencies": {}
+}
